@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from src.adapters.api.dependencies import get_process_candle_use_case
+from src.adapters.api.dependencies import get_http_process_candle_use_case
 from src.adapters.api.schemas.candle import (
     CandleRequestSchema,
     RecommendationResponseSchema,
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/market", tags=["Market"])
 )
 async def process_candle_endpoint(
     candle_in: CandleRequestSchema,
-    use_case: ProcessCandleUseCase = Depends(get_process_candle_use_case),
+    use_case: ProcessCandleUseCase = Depends(get_http_process_candle_use_case),
 ) -> RecommendationResponseSchema:
     command = ProcessCandleCommand(
         ticker=candle_in.ticker,

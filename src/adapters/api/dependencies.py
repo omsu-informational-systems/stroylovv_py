@@ -88,6 +88,43 @@ def get_process_candle_use_case(
     )
 
 
+def get_http_process_candle_use_case(
+    strategy: StrategyPort = Depends(get_strategy),
+    publisher: RecommendationPublisherPort = Depends(get_publisher),
+    registration: ServiceRegistration = Depends(get_service_registration),
+    kafka_manager: KafkaConnectionManager = Depends(get_kafka_manager),
+) -> ProcessCandleUseCase:
+    """
+    Вариант ProcessCandleUseCase для HTTP-эндпоинта /market/candles.
+
+    Публикует в Kafka только при активном Producer; в автономном/тестовом режиме
+    выполняет расчёт стратегии без ошибки отсутствующего соединения Kafka.
+    """
+    cfg = get_settings()
+    reg = (
+        registration
+        if isinstance(registration, ServiceRegistration)
+        else get_service_registration()
+    )
+    strat = strategy if isinstance(strategy, StrategyPort) else get_strategy()
+    mgr = (
+        kafka_manager
+        if isinstance(kafka_manager, KafkaConnectionManager)
+        else get_kafka_manager()
+    )
+    pub: RecommendationPublisherPort | None = (
+        (publisher if isinstance(publisher, RecommendationPublisherPort) else get_publisher())
+        if mgr.is_producer_connected
+        else None
+    )
+    return ProcessCandleUseCase(
+        strategy=strat,
+        publisher=pub,
+        registration=reg,
+        default_order_quantity=cfg.default_order_quantity,
+    )
+
+
 def get_process_registration_result_use_case(
     registration: ServiceRegistration = Depends(get_service_registration),
 ) -> ProcessRegistrationResultUseCase:

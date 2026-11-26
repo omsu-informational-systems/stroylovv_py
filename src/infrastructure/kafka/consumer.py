@@ -110,6 +110,17 @@ class KafkaConsumerService(EventConsumerPort):
         return msg
 
     @staticmethod
+    def _consume_batch_sync(consumer: Any, num_messages: int, timeout: float) -> list[Any]:
+        messages = consumer.consume(num_messages=num_messages, timeout=timeout)
+        valid: list[Any] = []
+        for msg in messages:
+            err = msg.error()
+            if err:
+                raise RuntimeError(f"Ошибка Kafka Consumer: {err.code()}")
+            valid.append(msg)
+        return valid
+
+    @staticmethod
     def _commit_sync(consumer: Any, message: Any) -> None:
         consumer.commit(message=message, asynchronous=False)
 
@@ -133,18 +144,16 @@ class KafkaConsumerService(EventConsumerPort):
                 raise TimeoutError(f"Не назначены разделы темы для группы '{label}'")
             await asyncio.to_thread(consumer.poll, 0.2)
 
-    async def _handle_answer_message(self, consumer: Any, message: Any) -> bool:
-        """
-        Обработать одно сообщение из answers-группы и зафиксировать смещение.
-
-        Чужие или невалидные сообщения в общей теме ответов пропускаются быстро
-        (asynchronous commit), а собственный ответ фиксируется синхронно.
-        Возвращает True, если обработан собственный ответ account.registration.result.
-        """
+    async def _dispatch_answer_message(
+        self,
+        message: Any,
+        *,
+        allow_recommendations: bool = True,
+    ) -> tuple[bool, bool]:
+        """Разобрать и обработать одно сообщение из темы ответов без коммита смещения."""
         raw = message.value()
         if raw is None:
-            await asyncio.to_thread(self._commit_async, consumer, message)
-            return False
+            return False, False
 
         topic = message.topic()
         is_own_registration = False
@@ -155,7 +164,7 @@ class KafkaConsumerService(EventConsumerPort):
                 cmd = EventMapper.parse_registration_result(raw)
                 if self._reg_result_use_case is not None:
                     is_own_registration = await self._reg_result_use_case.execute(cmd)
-            elif topic == self._settings.topic_recommendation_result:
+            elif allow_recommendations and topic == self._settings.topic_recommendation_result:
                 cmd = EventMapper.parse_recommendation_result(raw)
                 if self._rec_result_use_case is not None:
                     is_own_recommendation = await self._rec_result_use_case.execute(cmd)
@@ -166,33 +175,87 @@ class KafkaConsumerService(EventConsumerPort):
                 message.offset(),
                 parse_err,
             )
-            await asyncio.to_thread(self._commit_async, consumer, message)
-            return False
+            return False, False
 
+        return is_own_registration, is_own_recommendation
+
+    async def _handle_answer_message(self, consumer: Any, message: Any) -> bool:
+        """
+        Обработать одно сообщение из answers-группы и зафиксировать смещение.
+
+        Чужие или невалидные сообщения в общей теме ответов пропускаются быстро
+        (asynchronous commit), а собственный ответ фиксируется синхронно.
+        Возвращает True, если обработан собственный ответ account.registration.result.
+        """
+        is_own_registration, is_own_recommendation = await self._dispatch_answer_message(
+            message
+        )
         if is_own_registration or is_own_recommendation:
             await asyncio.to_thread(self._commit_sync, consumer, message)
         else:
             await asyncio.to_thread(self._commit_async, consumer, message)
         return is_own_registration
 
+    async def _commit_pending_foreign(
+        self,
+        consumer: Any,
+        pending_foreign: dict[tuple[str, int], Any],
+    ) -> None:
+        """Пакетно зафиксировать последние смещения чужих сообщений по каждой партиции."""
+        for foreign_msg in pending_foreign.values():
+            await asyncio.to_thread(self._commit_async, consumer, foreign_msg)
+
+    async def _handle_answer_batch(
+        self,
+        consumer: Any,
+        messages: list[Any],
+        *,
+        allow_recommendations: bool = True,
+    ) -> bool:
+        """
+        Пакетно обработать сообщения ответов.
+
+        Собственные ответы фиксируются синхронно, а чужие коммитятся одним асинхронным
+        подтверждением на партицию, чтобы исторический хвост не блокировал регистрацию.
+        """
+        pending_foreign: dict[tuple[str, int], Any] = {}
+        for msg in messages:
+            key = (msg.topic(), msg.partition())
+            is_own_registration, is_own_recommendation = await self._dispatch_answer_message(
+                msg,
+                allow_recommendations=allow_recommendations,
+            )
+            if is_own_registration or is_own_recommendation:
+                await asyncio.to_thread(self._commit_sync, consumer, msg)
+                pending_foreign.pop(key, None)
+                if is_own_registration:
+                    await self._commit_pending_foreign(consumer, pending_foreign)
+                    return True
+            else:
+                pending_foreign[key] = msg
+
+        await self._commit_pending_foreign(consumer, pending_foreign)
+        return False
+
     async def _perform_registration_handshake(self) -> bool:
         """
         Выполнить полный handshake регистрации:
-        1. Подписать answers-consumer и дождаться назначения разделов.
+        1. Подписать answers-consumer на account.registration.result и дождаться назначения разделов
+           (strategy.recommendation.result подключается после подтверждения, чтобы её хвост
+           не блокировал таймаут регистрации).
         2. Отправить account.registration.request.
         3. Ожидать собственный account.registration.result (REGISTERED / REJECTED).
         """
-        answer_topics = [
-            self._settings.topic_registration_result,
-            self._settings.topic_recommendation_result,
-        ]
         self._answers_consumer = self._manager.create_consumer(
             group_id=self._settings.kafka_answers_group_id
         )
         if self._answers_consumer is None:
             return False
 
-        await asyncio.to_thread(self._answers_consumer.subscribe, answer_topics)
+        await asyncio.to_thread(
+            self._answers_consumer.subscribe,
+            [self._settings.topic_registration_result],
+        )
         await self._wait_assignment(
             self._answers_consumer, self._settings.kafka_answers_group_id
         )
@@ -208,12 +271,26 @@ class KafkaConsumerService(EventConsumerPort):
                     "Нет ответа регистрации (account.registration.result); "
                     "проверьте настройки ключа и тем с преподавателем"
                 )
-            msg = await asyncio.to_thread(self._poll_one_sync, self._answers_consumer, 0.2)
-            if msg is None:
+            batch = await asyncio.to_thread(
+                self._consume_batch_sync, self._answers_consumer, 200, 0.2
+            )
+            if not batch:
                 continue
 
-            is_own = await self._handle_answer_message(self._answers_consumer, msg)
-            if is_own:
+            found = await self._handle_answer_batch(
+                self._answers_consumer,
+                batch,
+                allow_recommendations=False,
+            )
+            if found:
+                if self._registration.is_active:
+                    await asyncio.to_thread(
+                        self._answers_consumer.subscribe,
+                        [
+                            self._settings.topic_registration_result,
+                            self._settings.topic_recommendation_result,
+                        ],
+                    )
                 return self._registration.is_active
 
         return False
@@ -304,18 +381,21 @@ class KafkaConsumerService(EventConsumerPort):
                 )
 
                 while self._running:
-                    # 1. Читаем ответы платформы (strategy.recommendation.result и др.)
-                    answer_msg = await asyncio.to_thread(
-                        self._poll_one_sync, self._answers_consumer, 0.05
+                    # 1. Читаем пакет ответов платформы (strategy.recommendation.result и др.)
+                    answer_batch = await asyncio.to_thread(
+                        self._consume_batch_sync, self._answers_consumer, 50, 0.05
                     )
-                    if answer_msg is not None:
+                    if answer_batch:
                         try:
-                            await self._handle_answer_message(self._answers_consumer, answer_msg)
+                            await self._handle_answer_batch(
+                                self._answers_consumer,
+                                answer_batch,
+                                allow_recommendations=True,
+                            )
                         except Exception as ans_err:
                             logger.error(
-                                "Ошибка обработки ответа платформы (topic=%s, offset=%s): %s",
-                                answer_msg.topic(),
-                                answer_msg.offset(),
+                                "Ошибка обработки пакета ответов платформы (count=%d): %s",
+                                len(answer_batch),
                                 ans_err,
                             )
 

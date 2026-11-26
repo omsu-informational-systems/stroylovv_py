@@ -88,8 +88,25 @@ class _FakeKafkaMessage:
 
 
 class _FakeConsumer:
-    def __init__(self) -> None:
+    def __init__(self, batches: list[list[_FakeKafkaMessage]] | None = None) -> None:
         self.committed: list[tuple[int, bool]] = []
+        self.subscriptions: list[list[str]] = []
+        self._batches = list(batches or [])
+        self._topics = ["account.registration.result"]
+
+    def subscribe(self, topics: list[str]) -> None:
+        self.subscriptions.append(list(topics))
+
+    def assignment(self) -> list[str]:
+        return ["tp-0"]
+
+    def poll(self, timeout: float = 0.2):
+        return None
+
+    def consume(self, num_messages: int = 1, timeout: float = 0.2) -> list[_FakeKafkaMessage]:
+        if self._batches:
+            return self._batches.pop(0)
+        return []
 
     def commit(self, *, message, asynchronous: bool = True) -> None:
         self.committed.append((message.offset(), asynchronous))
@@ -199,3 +216,108 @@ async def test_candle_offset_committed_synchronously_after_confirmed_publish() -
     assert len(published) == 1
     assert published[0].close.decimal_value == Decimal("281.50")
     assert fake_consumer.committed == [(77, False)]
+
+
+@pytest.mark.asyncio
+async def test_registration_handshake_subscribes_only_registration_first_and_batches_foreign() -> None:
+    from src.application.use_cases.process_registration_result import (
+        ProcessRegistrationResultUseCase,
+    )
+    from src.application.use_cases.register_service import RegisterServiceUseCase
+
+    cfg = Settings(
+        _env_file=None,
+        kafka_username="example-key",
+        kafka_password="example-password",
+    )
+    reg = ServiceRegistration(
+        service_name="breakout-strategy",
+        account_id="stroylov-v",
+        group_id="МИБ-401",
+        strategy_id="hybrid-breakout-stroylov",
+    )
+
+    class _FakeRegPublisher:
+        async def publish_registration(self, registration: ServiceRegistration) -> str:
+            return "req-evt-100"
+
+    foreign_1 = _FakeKafkaMessage(
+        topic="account.registration.result",
+        offset=10,
+        partition=0,
+        payload={
+            "eventId": "r-1",
+            "eventType": "account.registration.result",
+            "causationId": "req-other-1",
+            "payload": {
+                "serviceName": "other-svc",
+                "accountId": "other-acc",
+                "status": "REGISTERED",
+            },
+        },
+    )
+    foreign_2 = _FakeKafkaMessage(
+        topic="account.registration.result",
+        offset=11,
+        partition=0,
+        payload={
+            "eventId": "r-2",
+            "eventType": "account.registration.result",
+            "causationId": "req-other-2",
+            "payload": {
+                "serviceName": "other-svc-2",
+                "accountId": "other-acc-2",
+                "status": "REGISTERED",
+            },
+        },
+    )
+    own_ok = _FakeKafkaMessage(
+        topic="account.registration.result",
+        offset=12,
+        partition=0,
+        payload={
+            "eventId": "r-3",
+            "eventType": "account.registration.result",
+            "causationId": "req-evt-100",
+            "payload": {
+                "secretKey": "example-key",
+                "serviceName": "breakout-strategy",
+                "accountId": "stroylov-v",
+                "strategyId": "hybrid-breakout-stroylov",
+                "status": "REGISTERED",
+            },
+        },
+    )
+
+    fake_consumer = _FakeConsumer(batches=[[foreign_1, foreign_2, own_ok]])
+    manager = KafkaConnectionManager(cfg)
+    manager.create_consumer = lambda group_id: fake_consumer  # type: ignore[method-assign]
+
+    service = KafkaConsumerService(
+        connection_manager=manager,
+        process_candle_use_case=ProcessCandleUseCase(
+            strategy=DonchianStrategyAdapter(window=2),
+            registration=reg,
+        ),
+        settings=cfg,
+        registration=reg,
+        register_service_use_case=RegisterServiceUseCase(
+            publisher=_FakeRegPublisher(),  # type: ignore[arg-type]
+            registration=reg,
+        ),
+        process_registration_result_use_case=ProcessRegistrationResultUseCase(
+            registration=reg,
+            expected_secret_key="example-key",
+        ),
+    )
+    service._running = True
+
+    ok = await service._perform_registration_handshake()
+    assert ok is True
+    assert reg.is_active is True
+    assert fake_consumer.subscriptions == [
+        ["account.registration.result"],
+        ["account.registration.result", "strategy.recommendation.result"],
+    ]
+    # Чужие сообщения на той же партиции не перезаписывают sync-коммит более нового собственного ответа
+    assert fake_consumer.committed == [(12, False)]

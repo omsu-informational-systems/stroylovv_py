@@ -15,6 +15,15 @@ from src.domain.value_objects.signal import Signal
 logger = logging.getLogger(__name__)
 
 class HybridTrioModel:
+    """
+    Доменный агрегат гибридной стратегии для трио активов:
+    - primary_ticker (по умолчанию T): актив парной связки.
+    - benchmark_ticker (по умолчанию SBER): бенчмарк финсектора и индикатор тренда.
+    - momentum_ticker (по умолчанию OZON): ростовой лидер, торгуемый по трендовому пробою с фильтром объёма.
+
+    Все параметры и тикеры полностью настраиваются через параметры конструктора (передаются из env).
+    """
+
     def __init__(
         self,
         primary_ticker: str,
@@ -68,6 +77,22 @@ class HybridTrioModel:
         self._ratios: deque[float] = deque(maxlen=pairs_window)
         self._primary_position: Signal = Signal.HOLD
         self._benchmark_trending_up: bool = False
+
+    @property
+    def primary_ticker(self) -> str:
+        return self._primary
+
+    @property
+    def benchmark_ticker(self) -> str:
+        return self._benchmark
+
+    @property
+    def momentum_ticker(self) -> str:
+        return self._momentum
+
+    @property
+    def supported_tickers(self) -> set[str]:
+        return set(self._supported_tickers)
 
     def process_candle(self, candle: Candle) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
         ticker = candle.ticker.upper()
