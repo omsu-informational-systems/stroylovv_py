@@ -9,12 +9,7 @@ class HybridTrioStrategyAdapter(StrategyPort):
     """
     Адаптер гибридной стратегии (Infrastructure Layer).
 
-    Реализует StrategyPort:
-    - primary_ticker + benchmark_ticker: парный арбитраж с подтверждением тренда
-    - momentum_ticker: импульсный трендовый моментум с фильтром объёма
-    - прочие тикеры: защита капитала (HOLD)
-
-    Все тикеры и параметры загружаются напрямую из конфигурации Settings (.env).
+    Реализует StrategyPort. Все тикеры и параметры загружаются из Settings (.env).
     """
 
     def __init__(
@@ -29,6 +24,7 @@ class HybridTrioStrategyAdapter(StrategyPort):
         z_entry: float | None = None,
         z_exit: float | None = None,
         volume_multiplier: float | None = None,
+        eod_close_time: str | None = None,
     ) -> None:
         cfg = settings or default_settings
         self._model = HybridTrioModel(
@@ -40,6 +36,7 @@ class HybridTrioStrategyAdapter(StrategyPort):
             z_entry=z_entry if z_entry is not None else cfg.hybrid_z_entry,
             z_exit=z_exit if z_exit is not None else cfg.hybrid_z_exit,
             volume_multiplier=volume_multiplier if volume_multiplier is not None else cfg.hybrid_volume_multiplier,
+            eod_close_time=eod_close_time or cfg.eod_close_time,
         )
 
     @property

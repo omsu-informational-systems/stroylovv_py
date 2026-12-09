@@ -21,3 +21,6 @@ class ProcessCandleCommand:
     correlation_id: str | None = None
     run_id: str | None = None
     sequence_number: int | None = None
+    trading_date: str | None = None
+    session_phase: str | None = None
+    is_warmup: bool = False

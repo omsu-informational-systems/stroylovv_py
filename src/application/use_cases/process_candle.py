@@ -69,6 +69,10 @@ class ProcessCandleUseCase:
             close=Price(command.close),
             volume=command.volume,
             interval=interval,
+            run_id=command.run_id,
+            trading_date=command.trading_date,
+            session_phase=command.session_phase,
+            is_warmup=command.is_warmup,
         )
 
         recommendation = self._strategy.evaluate(candle)

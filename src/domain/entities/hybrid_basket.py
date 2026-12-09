@@ -1,20 +1,47 @@
-import logging
 from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 
+from src.domain.entities._session_rules import (
+    closing_signal_for_position,
+    is_end_of_trading_day,
+    parse_eod_close_time,
+    resolve_run_key,
+)
 from src.domain.entities.candle import Candle
 from src.domain.entities.recommendation import TradeRecommendation
 from src.domain.events.recommendation_events import RecommendationCreatedEvent
 from src.domain.exceptions.base import InvalidPairConfigError
 from src.domain.value_objects.bands import DonchianBands
 from src.domain.value_objects.confidence import Confidence
-from src.domain.value_objects.price import Price
 from src.domain.value_objects.signal import Signal
 
-logger = logging.getLogger(__name__)
+
+@dataclass
+class _HybridRunState:
+    """Изолированное состояние гибридной стратегии для конкретного run_id."""
+
+    highs: dict[str, deque[float]] = field(default_factory=dict)
+    lows: dict[str, deque[float]] = field(default_factory=dict)
+    volumes: dict[str, deque[float]] = field(default_factory=dict)
+    last_prices: dict[str, float] = field(default_factory=dict)
+    ratios: deque[float] = field(default_factory=deque)
+    positions: dict[str, Signal] = field(default_factory=dict)
+    benchmark_trending_up: bool = False
+    trading_date: str = ""
+    closed_for_day: bool = False
+
 
 class HybridTrioModel:
+    """
+    Доменный агрегат гибридной стратегии для трио активов:
+    - primary_ticker + benchmark_ticker: парный арбитраж с подтверждением тренда
+    - momentum_ticker: трендовый пробой с фильтром объёма
+    """
+
+    DEFAULT_EOD_CLOSE_TIME: str = "23:40"
+
     def __init__(
         self,
         primary_ticker: str,
@@ -26,6 +53,7 @@ class HybridTrioModel:
         z_exit: float = 0.5,
         volume_multiplier: float = 1.25,
         min_std_ratio: float = 0.0005,
+        eod_close_time: str = DEFAULT_EOD_CLOSE_TIME,
     ) -> None:
         p_tick = primary_ticker.strip().upper()
         b_tick = benchmark_ticker.strip().upper()
@@ -57,55 +85,114 @@ class HybridTrioModel:
         self._z_exit = z_exit
         self._vol_mult = volume_multiplier
         self._min_std_ratio = min_std_ratio
+        self._close_hour, self._close_minute = parse_eod_close_time(eod_close_time)
+        self._states: dict[str, _HybridRunState] = {}
 
-        # Состояние истории свечей по тикерам
-        self._highs: dict[str, deque[float]] = {}
-        self._lows: dict[str, deque[float]] = {}
-        self._volumes: dict[str, deque[float]] = {}
+    @property
+    def primary_ticker(self) -> str:
+        return self._primary
 
-        # Состояние для связки Primary + Benchmark
-        self._last_prices: dict[str, float] = {}
-        self._ratios: deque[float] = deque(maxlen=pairs_window)
-        self._primary_position: Signal = Signal.HOLD
-        self._benchmark_trending_up: bool = False
+    @property
+    def benchmark_ticker(self) -> str:
+        return self._benchmark
 
-    def process_candle(self, candle: Candle) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
-        ticker = candle.ticker.upper()
+    @property
+    def momentum_ticker(self) -> str:
+        return self._momentum
+
+    @property
+    def supported_tickers(self) -> set[str]:
+        return set(self._supported_tickers)
+
+    def _get_state(self, run_key: str) -> _HybridRunState:
+        state = self._states.get(run_key)
+        if state is None:
+            state = _HybridRunState(ratios=deque(maxlen=self._pairs_window))
+            self._states[run_key] = state
+        return state
+
+    def _ensure_history(self, state: _HybridRunState, ticker: str) -> None:
+        if ticker not in state.highs:
+            state.highs[ticker] = deque(maxlen=self._donchian_window)
+            state.lows[ticker] = deque(maxlen=self._donchian_window)
+            state.volumes[ticker] = deque(maxlen=self._donchian_window)
+
+    def process_candle(
+        self,
+        candle: Candle,
+    ) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
+        ticker = candle.ticker.strip().upper()
         now = datetime.now(tz=timezone.utc)
+        run_key = resolve_run_key(candle)
+        trading_date = candle.effective_trading_date()
+        state = self._get_state(run_key)
+
+        if state.trading_date and trading_date != state.trading_date:
+            state.positions.clear()
+            state.closed_for_day = False
+        state.trading_date = trading_date
 
         if ticker not in self._supported_tickers:
-            return self._build_recommendation(candle, now, Signal.HOLD, 0.0)
+            return self._build_recommendation(
+                candle, now, Signal.HOLD, 0.0, trading_date=trading_date,
+                reason=f"Тикер {ticker} вне целевой корзины",
+            )
 
-        # Защита от флэта и нулевых объёмов
+        if is_end_of_trading_day(candle, self._close_hour, self._close_minute):
+            state.closed_for_day = True
+            open_pos = state.positions.get(ticker, Signal.HOLD)
+            if open_pos is not Signal.HOLD:
+                close_sig = closing_signal_for_position(open_pos)
+                state.positions[ticker] = Signal.HOLD
+                return self._build_recommendation(
+                    candle, now, close_sig, 1.0, trading_date=trading_date,
+                    reason=f"Закрытие позиции ({open_pos.value}) в конце торгового дня (EOD)",
+                )
+            return self._build_recommendation(
+                candle, now, Signal.HOLD, 0.0, trading_date=trading_date,
+                reason="Конец торгового дня (EOD): открытой позиции нет",
+            )
+
+        if state.closed_for_day:
+            return self._build_recommendation(
+                candle, now, Signal.HOLD, 0.0, trading_date=trading_date,
+                reason="Торговый день завершён правилом EOD",
+            )
+
         if candle.volume <= 0.0 or candle.high.value == candle.low.value:
-            logger.debug("Пропуск свечи (flat/zero volume): ticker=%s, vol=%s", ticker, candle.volume)
-            return self._build_recommendation(candle, now, Signal.HOLD, 0.0)
+            return self._build_recommendation(
+                candle, now, Signal.HOLD, 0.0, trading_date=trading_date,
+                reason="Пропуск неликвидной свечи (нулевой объём или high == low)",
+            )
 
-        self._ensure_history(ticker)
+        self._ensure_history(state, ticker)
 
         if ticker == self._momentum:
-            return self._process_momentum(candle, now)
+            return self._process_momentum(candle, state, trading_date, now)
 
-        return self._process_pairs(candle, now)
+        return self._process_pairs(candle, state, trading_date, now)
 
-    def _ensure_history(self, ticker: str) -> None:
-        if ticker not in self._highs:
-            self._highs[ticker] = deque(maxlen=self._donchian_window)
-            self._lows[ticker] = deque(maxlen=self._donchian_window)
-            self._volumes[ticker] = deque(maxlen=self._donchian_window)
-
-    def _process_momentum(self, candle: Candle, now: datetime) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
+    def _process_momentum(
+        self,
+        candle: Candle,
+        state: _HybridRunState,
+        trading_date: str,
+        now: datetime,
+    ) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
         ticker = self._momentum
-        highs = self._highs[ticker]
-        lows = self._lows[ticker]
-        vols = self._volumes[ticker]
+        highs = state.highs[ticker]
+        lows = state.lows[ticker]
+        vols = state.volumes[ticker]
         close_val = candle.close.value
 
-        if len(highs) < self._donchian_window:
+        if candle.is_warmup or len(highs) < self._donchian_window:
             highs.append(candle.high.value)
             lows.append(candle.low.value)
             vols.append(candle.volume)
-            return self._build_recommendation(candle, now, Signal.HOLD, 0.0, reason=f"Накопление окна (моментум): {len(highs)}/{self._donchian_window}")
+            return self._build_recommendation(
+                candle, now, Signal.HOLD, 0.0, trading_date=trading_date,
+                reason=f"Накопление окна (моментум): {len(highs)}/{self._donchian_window}",
+            )
 
         upper = max(highs)
         lower = min(lows)
@@ -115,45 +202,60 @@ class HybridTrioModel:
         signal = Signal.HOLD
         confidence = 0.0
         reason = "Удержание (нет пробоя или объёма)"
+        pos = state.positions.get(ticker, Signal.HOLD)
 
         if close_val > upper and candle.volume >= (avg_vol * self._vol_mult):
-            signal = Signal.BUY
-            confidence = min(1.0, (close_val - upper) / (bands.width or 1.0) * 2.0)
-            reason = f"Пробой канала Дончиана с объёмом {candle.volume:.1f} > {avg_vol * self._vol_mult:.1f}"
+            if pos is not Signal.BUY:
+                signal = Signal.BUY
+                state.positions[ticker] = Signal.BUY
+                confidence = min(1.0, (close_val - upper) / (bands.width or 1.0) * 2.0)
+                reason = f"Пробой канала Дончиана с объёмом {candle.volume:.1f} >= {avg_vol * self._vol_mult:.1f}"
         elif close_val < (upper + lower) / 2.0:
-            signal = Signal.HOLD
-            confidence = 0.0
+            if pos is Signal.BUY:
+                signal = Signal.SELL
+                state.positions[ticker] = Signal.HOLD
+                confidence = 0.6
+                reason = "Выход из моментум-позиции при откате ниже середины канала"
 
         highs.append(candle.high.value)
         lows.append(candle.low.value)
         vols.append(candle.volume)
 
-        return self._build_recommendation(candle, now, signal, confidence, upper, lower, reason)
+        return self._build_recommendation(
+            candle, now, signal, confidence, upper, lower, reason, trading_date=trading_date
+        )
 
-    def _process_pairs(self, candle: Candle, now: datetime) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
-        ticker = candle.ticker.upper()
-        self._last_prices[ticker] = candle.close.value
+    def _process_pairs(
+        self,
+        candle: Candle,
+        state: _HybridRunState,
+        trading_date: str,
+        now: datetime,
+    ) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
+        ticker = candle.ticker.strip().upper()
+        state.last_prices[ticker] = candle.close.value
 
-        if self._primary in self._last_prices and self._benchmark in self._last_prices:
-            current_ratio = self._last_prices[self._primary] / self._last_prices[self._benchmark]
-            self._ratios.append(current_ratio)  
+        if self._primary in state.last_prices and self._benchmark in state.last_prices:
+            bench_p = state.last_prices[self._benchmark]
+            if bench_p > 0:
+                state.ratios.append(state.last_prices[self._primary] / bench_p)
 
-        highs = self._highs[ticker]
-        lows = self._lows[ticker]
-        vols = self._volumes[ticker]
+        highs = state.highs[ticker]
+        lows = state.lows[ticker]
+        vols = state.volumes[ticker]
 
-        if len(self._ratios) < self._pairs_window or len(highs) < self._donchian_window:
+        if candle.is_warmup or len(state.ratios) < self._pairs_window or len(highs) < self._donchian_window:
             highs.append(candle.high.value)
             lows.append(candle.low.value)
             vols.append(candle.volume)
             return self._build_recommendation(
-                candle, now, Signal.HOLD, 0.0, 
-                reason=f"Накопление окна (пары): ratios={len(self._ratios)}/{self._pairs_window}, highs={len(highs)}/{self._donchian_window}"
+                candle, now, Signal.HOLD, 0.0, trading_date=trading_date,
+                reason=f"Накопление окна (пары): ratios={len(state.ratios)}/{self._pairs_window}, highs={len(highs)}/{self._donchian_window}",
             )
 
-        n = len(self._ratios)
-        mean_r = sum(self._ratios) / n
-        var_r = sum((r - mean_r) ** 2 for r in self._ratios) / n
+        n = len(state.ratios)
+        mean_r = sum(state.ratios) / n
+        var_r = sum((r - mean_r) ** 2 for r in state.ratios) / n
         std_r = math.sqrt(var_r)
 
         if std_r < self._min_std_ratio:
@@ -161,22 +263,22 @@ class HybridTrioModel:
             lows.append(candle.low.value)
             vols.append(candle.volume)
             return self._build_recommendation(
-                candle, now, Signal.HOLD, 0.0, 
-                reason=f"Низкая волатильность спреда: std={std_r:.6f} < min={self._min_std_ratio}"
+                candle, now, Signal.HOLD, 0.0, trading_date=trading_date,
+                reason=f"Низкая волатильность спреда: std={std_r:.6f} < min={self._min_std_ratio}",
             )
 
-        current_r = self._last_prices.get(self._primary, 1.0) / (self._last_prices.get(self._benchmark, 1.0) or 1.0)
+        current_r = state.last_prices.get(self._primary, 1.0) / (state.last_prices.get(self._benchmark, 1.0) or 1.0)
         z_score = (current_r - mean_r) / std_r
 
         if ticker == self._benchmark and len(highs) >= self._donchian_window:
             bench_upper = max(highs)
             bench_lower = min(lows)
             if candle.close.value > bench_upper:
-                self._benchmark_trending_up = True
+                state.benchmark_trending_up = True
             elif candle.close.value < (bench_upper + bench_lower) / 2.0:
-                self._benchmark_trending_up = False
+                state.benchmark_trending_up = False
 
-        bench_trending_up = self._benchmark_trending_up
+        bench_trending_up = state.benchmark_trending_up
         signal = Signal.HOLD
         confidence = 0.0
         reason = "Удержание (Z-score в нейтральной зоне)"
@@ -186,27 +288,30 @@ class HybridTrioModel:
                 signal = Signal.BUY
                 confidence = 1.0 if bench_trending_up else min(1.0, abs(z_score) / 3.0)
                 reason = f"Primary отстал (Z={z_score:.2f}), Benchmark тренд={'UP' if bench_trending_up else 'DOWN'}"
-                self._primary_position = Signal.BUY
+                state.positions[ticker] = Signal.BUY
             elif z_score >= self._z_entry:
                 signal = Signal.SELL
                 confidence = min(1.0, abs(z_score) / 3.0)
                 reason = f"Primary перегрет (Z={z_score:.2f})"
-                self._primary_position = Signal.SELL
+                state.positions[ticker] = Signal.SELL
             elif abs(z_score) <= self._z_exit:
-                self._primary_position = Signal.HOLD
+                state.positions[ticker] = Signal.HOLD
             else:
-                signal = self._primary_position
-                confidence = min(1.0, abs(z_score) / 3.0)
-                reason = f"Следование позиции (Z={z_score:.2f})"
-
+                signal = state.positions.get(ticker, Signal.HOLD)
+                confidence = min(1.0, abs(z_score) / 3.0) if signal is not Signal.HOLD else 0.0
+                if signal is not Signal.HOLD:
+                    reason = f"Следование позиции (Z={z_score:.2f})"
         elif ticker == self._benchmark:
             if z_score >= self._z_entry:
                 signal = Signal.BUY
                 confidence = min(1.0, abs(z_score) / 3.0)
+                state.positions[ticker] = Signal.BUY
                 reason = f"Benchmark пробой вверх (Z={z_score:.2f})"
             elif z_score <= -self._z_entry:
                 signal = Signal.HOLD if bench_trending_up else Signal.SELL
-                confidence = min(1.0, abs(z_score) / 3.0)
+                confidence = min(1.0, abs(z_score) / 3.0) if signal is Signal.SELL else 0.0
+                if signal is Signal.SELL:
+                    state.positions[ticker] = Signal.SELL
                 reason = f"Benchmark пробой вниз (Z={z_score:.2f}), тренд={'UP(игнор)' if bench_trending_up else 'DOWN'}"
 
         upper_band = candle.close.value * (1 + (std_r / (mean_r or 1.0)) * self._z_entry)
@@ -216,7 +321,9 @@ class HybridTrioModel:
         lows.append(candle.low.value)
         vols.append(candle.volume)
 
-        return self._build_recommendation(candle, now, signal, confidence, upper_band, lower_band, reason)
+        return self._build_recommendation(
+            candle, now, signal, confidence, upper_band, lower_band, reason, trading_date=trading_date
+        )
 
     def _build_recommendation(
         self,
@@ -227,40 +334,35 @@ class HybridTrioModel:
         upper: float | None = None,
         lower: float | None = None,
         reason: str = "",
+        *,
+        trading_date: str = "",
     ) -> tuple[TradeRecommendation, RecommendationCreatedEvent]:
-        """Создаёт сущность и ОБОГАЩАЕТ её контекстом (исправление бага с qty=0)."""
         bands = DonchianBands(
             upper=max(upper or candle.high.value, lower or candle.low.value),
-            lower=min(upper or candle.high.value, lower or candle.low.value)
+            lower=min(upper or candle.high.value, lower or candle.low.value),
         )
         conf_vo = Confidence(round(confidence, 4))
-        
+        ticker = candle.ticker.strip().upper()
+
         rec = TradeRecommendation(
-            ticker=candle.ticker.upper(),
+            ticker=ticker,
             timestamp=timestamp,
             signal=signal,
             close=candle.close,
             bands=bands,
             confidence=conf_vo,
-            source_event_id=getattr(candle, 'event_id', None),
-            correlation_id=getattr(candle, 'correlation_id', None),
-            run_id=getattr(candle, 'run_id', None),
-            sequence_number=getattr(candle, 'sequence_number', None),
-        )
-        
-        # КРИТИЧЕСКИ ВАЖНО: Вызываем enrich_context, чтобы проставить suggested_quantity и reason
-        rec.enrich_context(
-            default_order_quantity=1,
-            reason=reason or rec.reason,
+            reason=reason,
+            metadata={"strategy": "hybrid", "tradingDate": trading_date},
+            run_id=candle.run_id,
         )
 
-        evt = RecommendationCreatedEvent(
-            ticker=rec.ticker,
-            timestamp=rec.timestamp,
-            signal=rec.signal,
-            close=rec.close.value,
-            upper_band=rec.upper_band,
-            lower_band=rec.lower_band,
-            confidence=rec.confidence_value,
+        event = RecommendationCreatedEvent(
+            ticker=ticker,
+            timestamp=timestamp,
+            signal=signal,
+            close=candle.close.value,
+            upper_band=bands.upper,
+            lower_band=bands.lower,
+            confidence=conf_vo.value,
         )
-        return rec, evt
+        return rec, event

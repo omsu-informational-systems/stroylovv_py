@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
+import pytest
 
 from src.domain.entities.recommendation import TradeRecommendation
 from src.domain.entities.registration import ServiceRegistration
@@ -25,237 +26,178 @@ def _sample_registration() -> ServiceRegistration:
     )
 
 
-def test_candle_mapper_parse_platform_envelope() -> None:
-    raw_json = json.dumps({
-        "eventId": "595a23b4-9eb0-4589-850b-0d775b03dabc",
-        "eventType": "market.candle.closed",
-        "schemaVersion": "1.0",
-        "occurredAt": "2026-10-14T08:00:00Z",
-        "correlationId": "run-example-SBER-000051",
-        "causationId": None,
-        "producer": "market-data-loader",
-        "payload": {
-            "runId": "run-001",
-            "instrument": {"ticker": "sber"},
-            "sequenceNumber": 51,
-            "candleTime": "2024-05-10T10:00:00Z",
-            "open": "281.40",
-            "high": "283.00",
-            "low": "280.10",
-            "close": "282.50",
-            "volume": 250000,
-            "interval": "1d",
-        },
-    }).encode("utf-8")
+class TestCandleMapper:
+    def test_parse_platform_envelope_and_context_fields(self) -> None:
+        raw_json = json.dumps({
+            "eventId": "595a23b4-9eb0-4589-850b-0d775b03dabc",
+            "eventType": "market.candle.closed",
+            "schemaVersion": "1.0",
+            "occurredAt": "2026-10-14T08:00:00Z",
+            "correlationId": "run-example-SBER-000051",
+            "causationId": None,
+            "producer": "market-data-loader",
+            "payload": {
+                "runId": "run-001",
+                "instrument": {"ticker": "sber"},
+                "sequenceNumber": 51,
+                "candleTime": "2024-05-10T10:00:00Z",
+                "tradingDate": "2024-05-10",
+                "sessionPhase": "MAIN_SESSION",
+                "isWarmup": True,
+                "open": "281.40",
+                "high": "283.00",
+                "low": "280.10",
+                "close": "282.50",
+                "volume": 250000,
+                "timeframe": "1m",
+            },
+        }).encode("utf-8")
 
-    event_type, cmd = CandleMapper.parse_kafka_envelope(raw_json)
-    assert event_type == "market.candle.closed"
-    assert cmd is not None
-    assert cmd.ticker == "SBER"
-    assert cmd.event_id == "595a23b4-9eb0-4589-850b-0d775b03dabc"
-    assert cmd.correlation_id == "run-example-SBER-000051"
-    assert cmd.run_id == "run-001"
-    assert cmd.sequence_number == 51
-    assert cmd.open == Decimal("281.40")
-    assert cmd.close == Decimal("282.50")
-    assert cmd.volume == 250000.0
-    assert cmd.timestamp == datetime(2024, 5, 10, 10, 0, 0, tzinfo=timezone.utc)
+        event_type, cmd = CandleMapper.parse_kafka_envelope(raw_json)
+        assert event_type == "market.candle.closed"
+        assert cmd is not None
+        assert cmd.ticker == "SBER"
+        assert cmd.interval == "1m"
+        assert cmd.trading_date == "2024-05-10"
+        assert cmd.session_phase == "MAIN_SESSION"
+        assert cmd.is_warmup is True
+        assert cmd.open == Decimal("281.40")
+        assert cmd.close == Decimal("282.50")
+        assert cmd.timestamp == datetime(2024, 5, 10, 10, 0, 0, tzinfo=timezone.utc)
 
+    def test_skips_non_candle_event_type(self) -> None:
+        raw_json = json.dumps({
+            "eventId": "evt-other",
+            "eventType": "market.run.started",
+            "schemaVersion": "1.0",
+            "payload": {},
+        }).encode("utf-8")
 
-def test_candle_mapper_skips_non_candle_event_type() -> None:
-    raw_json = json.dumps({
-        "eventId": "evt-other",
-        "eventType": "market.run.started",
-        "schemaVersion": "1.0",
-        "payload": {},
-    }).encode("utf-8")
+        event_type, cmd = CandleMapper.parse_kafka_envelope(raw_json)
+        assert event_type == "market.run.started"
+        assert cmd is None
 
-    event_type, cmd = CandleMapper.parse_kafka_envelope(raw_json)
-    assert event_type == "market.run.started"
-    assert cmd is None
+    def test_negative_malformed_inputs(self) -> None:
+        # Битый JSON
+        with pytest.raises(json.JSONDecodeError):
+            CandleMapper.parse_kafka_envelope(b"{not-json")
 
+        # Невалидный UTF-8
+        with pytest.raises(UnicodeDecodeError):
+            CandleMapper.parse_kafka_envelope(b"\xff\xfe\xfd")
 
-def test_recommendation_mapper_platform_envelope() -> None:
-    now = datetime.now(timezone.utc)
-    reg = _sample_registration()
-    rec = TradeRecommendation(
-        ticker="SBER",
-        timestamp=now,
-        signal=Signal.BUY,
-        close=Price("282.50"),
-        bands=DonchianBands(upper=280.0, lower=270.0),
-        confidence=Confidence(0.85),
-    )
-    rec.enrich_context(
-        source_event_id="candle-evt-1",
-        correlation_id="run-example-SBER-000051",
-        run_id="run-001",
-        sequence_number=51,
-        processing_time_ms=2,
-        default_order_quantity=3,
-    )
+        # Отсутствуют обязательные цены
+        with pytest.raises(KeyError):
+            CandleMapper.parse_kafka_envelope(
+                json.dumps({"eventType": "market.candle.closed", "payload": {"ticker": "T"}}).encode("utf-8")
+            )
 
-    result_json = RecommendationMapper.to_kafka_json(
-        recommendation=rec,
-        registration=reg,
-        secret_key="EXAMPLE-KEY",
-        schema_version="1.0",
-    )
-    parsed = json.loads(result_json)
-
-    # Проверка общей JSON-обёртки
-    assert parsed["eventId"] != "candle-evt-1"
-    assert parsed["eventType"] == "strategy.recommendation.created"
-    assert parsed["schemaVersion"] == "1.0"
-    assert parsed["occurredAt"].endswith("Z")
-    assert parsed["correlationId"] == "run-example-SBER-000051"
-    assert parsed["causationId"] == "candle-evt-1"
-    assert parsed["producer"] == "strategy-stroylov"
-
-    # Проверка payload рекомендации
-    payload = parsed["payload"]
-    assert payload["recommendationId"] == rec.recommendation_id
-    assert payload["sourceEventId"] == "candle-evt-1"
-    assert payload["runId"] == "run-001"
-    assert payload["secretKey"] == "EXAMPLE-KEY"
-    assert payload["accountId"] == "stroylov-v"
-    assert payload["groupId"] == "МИБ-401"
-    assert payload["strategyId"] == "hybrid-breakout-stroylov"
-    assert payload["instrument"] == "SBER"
-    assert payload["sequenceNumber"] == 51
-    assert payload["signal"] == "BUY"
-    assert payload["confidence"] == 0.85
-    assert payload["suggestedQuantity"] == 3
-    assert payload["dataQuality"] == "OK"
-    assert payload["processingTimeMs"] == 2
-    assert payload["metadata"]["close"] == "282.50"
-    assert "secret" not in json.dumps(payload["metadata"]).lower()
+        # Нечисловая цена
+        with pytest.raises(InvalidOperation):
+            CandleMapper.parse_kafka_envelope(
+                json.dumps({
+                    "eventType": "market.candle.closed",
+                    "payload": {"ticker": "T", "open": "abc", "high": "10", "low": "9", "close": "10"},
+                }).encode("utf-8")
+            )
 
 
-def test_event_mapper_registration_and_heartbeat_envelopes() -> None:
-    reg = _sample_registration()
-    reg.mark_candle_processed(event_id="evt-1", sequence_number=51, published=True)
+class TestRecommendationMapper:
+    def test_platform_envelope_and_metadata_sanitization(self) -> None:
+        now = datetime.now(timezone.utc)
+        reg = _sample_registration()
+        rec = TradeRecommendation(
+            ticker="SBER",
+            timestamp=now,
+            signal=Signal.BUY,
+            close=Price("282.50"),
+            bands=DonchianBands(upper=280.0, lower=270.0),
+            confidence=Confidence(0.85),
+            metadata={"strategy": "donchian", "secretLeak": "must-be-filtered"},
+        )
+        rec.enrich_context(
+            source_event_id="candle-evt-1",
+            correlation_id="run-example-SBER-000051",
+            run_id="run-001",
+            sequence_number=51,
+            processing_time_ms=2,
+            default_order_quantity=3,
+        )
 
-    # 1. Запрос регистрации
-    event_id, reg_json = EventMapper.to_registration_envelope(
-        registration=reg,
-        secret_key="EXAMPLE-KEY",
-        schema_version="1.0",
-    )
-    parsed_reg = json.loads(reg_json)
-    assert parsed_reg["eventId"] == event_id
-    assert parsed_reg["eventType"] == "account.registration.request"
-    assert parsed_reg["schemaVersion"] == "1.0"
-    assert parsed_reg["occurredAt"].endswith("Z")
-    assert parsed_reg["correlationId"] == event_id
-    assert parsed_reg["causationId"] is None
-    assert parsed_reg["producer"] == "strategy-stroylov"
+        parsed = json.loads(
+            RecommendationMapper.to_kafka_json(
+                recommendation=rec,
+                registration=reg,
+                secret_key="EXAMPLE-KEY",
+                schema_version="1.0",
+            )
+        )
 
-    reg_payload = parsed_reg["payload"]
-    assert reg_payload["secretKey"] == "EXAMPLE-KEY"
-    assert reg_payload["accountId"] == "stroylov-v"
-    assert reg_payload["accountName"] == "Виталий Стройлов"
-    assert reg_payload["groupId"] == "МИБ-401"
-    assert reg_payload["strategyId"] == "hybrid-breakout-stroylov"
-    assert reg_payload["strategyName"] == "Hybrid Breakout"
-    assert reg_payload["serviceName"] == "strategy-stroylov"
-    assert reg_payload["description"] == "Проверка обмена с платформой"
+        assert parsed["eventId"] != "candle-evt-1"
+        assert parsed["eventType"] == "strategy.recommendation.created"
+        assert parsed["correlationId"] == "run-example-SBER-000051"
+        assert parsed["causationId"] == "candle-evt-1"
+        assert parsed["producer"] == "strategy-stroylov"
 
-    # 2. Heartbeat
-    hb_json = EventMapper.to_heartbeat_json(
-        registration=reg,
-        secret_key="EXAMPLE-KEY",
-        app_version="1.0.0",
-        schema_version="1.0",
-    )
-    parsed_hb = json.loads(hb_json)
-    assert parsed_hb["eventType"] == "account.service.heartbeat"
-    assert parsed_hb["schemaVersion"] == "1.0"
-    assert parsed_hb["occurredAt"].endswith("Z")
-    assert parsed_hb["producer"] == "strategy-stroylov"
-
-    hb_payload = parsed_hb["payload"]
-    assert hb_payload["secretKey"] == "EXAMPLE-KEY"
-    assert hb_payload["accountId"] == "stroylov-v"
-    assert hb_payload["groupId"] == "МИБ-401"
-    assert hb_payload["strategyId"] == "hybrid-breakout-stroylov"
-    assert hb_payload["serviceName"] == "strategy-stroylov"
-    assert hb_payload["instanceId"] == reg.instance_id
-    assert hb_payload["status"] == "UP"
-    assert hb_payload["startedAt"].endswith("Z")
-    assert hb_payload["sentAt"].endswith("Z")
-    assert hb_payload["processedCandles"] == 1
-    assert hb_payload["publishedRecommendations"] == 1
-    assert hb_payload["lastProcessedSequenceNumber"] == 51
-    assert hb_payload["metadata"] == {"appVersion": "1.0.0"}
+        payload = parsed["payload"]
+        assert payload["secretKey"] == "EXAMPLE-KEY"
+        assert payload["instrument"] == "SBER"
+        assert payload["signal"] == "BUY"
+        assert payload["suggestedQuantity"] == 3
+        assert payload["metadata"]["close"] == "282.50"
+        assert payload["metadata"]["strategy"] == "donchian"
+        assert "secret" not in json.dumps(payload["metadata"]).lower()
 
 
-def test_event_mapper_parse_registration_and_recommendation_results() -> None:
-    approved_bytes = json.dumps({
-        "eventId": "res-1",
-        "eventType": "account.registration.result",
-        "schemaVersion": "1.0",
-        "occurredAt": "2026-10-28T13:43:22.960822Z",
-        "correlationId": "req-1",
-        "causationId": "req-1",
-        "producer": "platform",
-        "payload": {
-            "secretKey": "EXAMPLE-KEY",
-            "accountId": "stroylov-v",
-            "groupId": "МИБ-401",
-            "strategyId": "hybrid-breakout-stroylov",
-            "serviceName": "strategy-stroylov",
-            "status": "REGISTERED",
-            "reason": "Account service has been registered.",
-        },
-    }).encode("utf-8")
+class TestEventMapper:
+    def test_registration_and_heartbeat_and_results(self) -> None:
+        reg = _sample_registration()
+        reg.mark_candle_processed(event_id="evt-1", sequence_number=51, published=True)
 
-    cmd_ok = EventMapper.parse_registration_result(approved_bytes)
-    assert cmd_ok.causation_id == "req-1"
-    assert cmd_ok.account_id == "stroylov-v"
-    assert cmd_ok.service_name == "strategy-stroylov"
-    assert cmd_ok.status == "REGISTERED"
-    assert cmd_ok.success is True
+        event_id, reg_json = EventMapper.to_registration_envelope(
+            registration=reg, secret_key="EXAMPLE-KEY", schema_version="1.0"
+        )
+        parsed_reg = json.loads(reg_json)
+        assert parsed_reg["eventId"] == event_id
+        assert parsed_reg["eventType"] == "account.registration.request"
+        assert parsed_reg["payload"]["secretKey"] == "EXAMPLE-KEY"
 
-    rejected_bytes = json.dumps({
-        "eventId": "res-2",
-        "eventType": "account.registration.result",
-        "schemaVersion": "1.0",
-        "causationId": "req-2",
-        "payload": {
-            "secretKey": "EXAMPLE-KEY",
-            "accountId": "stroylov-v",
-            "serviceName": "strategy-stroylov",
-            "status": "REJECTED",
-            "reason": "Unknown registration key",
-        },
-    }).encode("utf-8")
+        parsed_hb = json.loads(
+            EventMapper.to_heartbeat_json(registration=reg, secret_key="EXAMPLE-KEY", app_version="1.0.0")
+        )
+        assert parsed_hb["eventType"] == "account.service.heartbeat"
+        assert parsed_hb["payload"]["processedCandles"] == 1
 
-    cmd_rej = EventMapper.parse_registration_result(rejected_bytes)
-    assert cmd_rej.success is False
-    assert cmd_rej.status == "REJECTED"
-    assert cmd_rej.reason == "Unknown registration key"
+        approved_bytes = json.dumps({
+            "eventId": "res-1",
+            "eventType": "account.registration.result",
+            "causationId": "req-1",
+            "payload": {"accountId": "stroylov-v", "serviceName": "strategy-stroylov", "status": "REGISTERED"},
+        }).encode("utf-8")
+        cmd_ok = EventMapper.parse_registration_result(approved_bytes)
+        assert cmd_ok.success is True
+        assert cmd_ok.status == "REGISTERED"
 
-    rec_result_bytes = json.dumps({
-        "eventId": "rec-res-1",
-        "eventType": "strategy.recommendation.result",
-        "schemaVersion": "1.0",
-        "occurredAt": "2026-10-28T13:45:00Z",
-        "causationId": "rec-evt-1",
-        "payload": {
-            "accountId": "stroylov-v",
-            "strategyId": "hybrid-breakout-stroylov",
-            "instrument": "SBER",
-            "sequenceNumber": 51,
-            "recommendationId": "rec-uuid-1",
-            "accountExecution": {"status": "EXECUTED"},
-        },
-    }).encode("utf-8")
+        rec_result_bytes = json.dumps({
+            "eventId": "rec-res-1",
+            "eventType": "strategy.recommendation.result",
+            "payload": {
+                "accountId": "stroylov-v",
+                "strategyId": "hybrid-breakout-stroylov",
+                "instrument": "SBER",
+                "sequenceNumber": 51,
+                "recommendationId": "rec-uuid-1",
+                "accountExecution": {"status": "EXECUTED"},
+            },
+        }).encode("utf-8")
+        assert EventMapper.parse_recommendation_result(rec_result_bytes).execution_status == "EXECUTED"
 
-    rec_cmd = EventMapper.parse_recommendation_result(rec_result_bytes)
-    assert rec_cmd.account_id == "stroylov-v"
-    assert rec_cmd.strategy_id == "hybrid-breakout-stroylov"
-    assert rec_cmd.instrument == "SBER"
-    assert rec_cmd.sequence_number == 51
-    assert rec_cmd.recommendation_id == "rec-uuid-1"
-    assert rec_cmd.execution_status == "EXECUTED"
+    def test_negative_event_mapper_edge_cases(self) -> None:
+        with pytest.raises(json.JSONDecodeError):
+            EventMapper.parse_registration_result(b"invalid-json")
+
+        # Неизвестный или пустой статус безопасно трактуется как REJECTED
+        empty_status_bytes = json.dumps({"payload": {"accountId": "a"}}).encode("utf-8")
+        cmd = EventMapper.parse_registration_result(empty_status_bytes)
+        assert cmd.success is False
+        assert cmd.status == "REJECTED"

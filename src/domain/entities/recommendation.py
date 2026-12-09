@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 import uuid
 
 from src.domain.value_objects.bands import DonchianBands
@@ -30,6 +31,7 @@ class TradeRecommendation:
     data_quality: str = "OK"
     reason: str = ""
     processing_time_ms: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     source_event_id: str | None = None
     correlation_id: str | None = None

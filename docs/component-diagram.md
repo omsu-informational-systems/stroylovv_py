@@ -5,14 +5,14 @@
 ```mermaid
 flowchart TB
     %% Внешние триггеры
-    ExtKafkaIn["Kafka Topics:<br/>• CANDLE_TOPIC (market.candle.closed)<br/>• account.registration.result"]
+    ExtKafkaIn["Kafka Topics:<br/>• CANDLE_TOPIC (market.candle.closed)<br/>• account.registration.result<br/>• strategy.recommendation.result"]
     ExtHttpIn["HTTP Клиент / Docker:<br/>• GET /health"]
     ExtKafkaOut["Kafka Topics:<br/>• account.registration.request<br/>• account.service.heartbeat<br/>• strategy.recommendation.created"]
 
     subgraph PresentationLayer ["1. Presentation / Delivery Layer (Адаптеры входа)"]
-        ConsumerService["KafkaConsumerService<br/>• Чтение топиков свечей и регистрации<br/>• Защита от сбоев брокера (reconnect loop)<br/>• Ручной коммит смещения (At-Least-Once)"]
-        HeartbeatWorker["HeartbeatWorker<br/>• Фоновый периодический таймер (10с)<br/>• Инициация сигналов доступности"]
-        HttpRouter["FastAPI HTTP Router<br/>• GET /health эндпоинт"]
+        ConsumerService["KafkaConsumerService<br/>• Чтение топиков свечей и ответов<br/>• Защита от битых сообщений и сбоев брокера<br/>• Ручной коммит смещения (At-Least-Once)"]
+        HeartbeatWorker["HeartbeatWorker<br/>• Фоновый периодический таймер (5с)<br/>• Инициация сигналов доступности"]
+        HttpRouter["FastAPI HTTP Router<br/>• GET /health, POST /market/candles"]
     end
 
     subgraph ApplicationLayer ["2. Application Layer (Сценарии использования / Use Cases)"]
@@ -28,7 +28,7 @@ flowchart TB
             EntCandle["Candle (Сущность свечи)<br/>• Инварианты: High >= Low, Close, Open > 0"]
             EntRec["TradeRecommendation<br/>• Сигналы: BUY / SELL / HOLD<br/>• Метрика confidence [0.0, 1.0]"]
             EntReg["ServiceRegistration<br/>• Статус допуска: is_active, is_rejected<br/>• Защита от публикации при отказе"]
-            ModelHybrid["HybridTrioModel / Donchian<br/>• Скользящие окна Donchian (20 свечей)<br/>• Z-score коинтеграции парного спреда<br/>• Защита от 'пурпурной стены' выходных"]
+            ModelHybrid["DonchianChannel / Pairs / HybridTrio<br/>• Изоляция состояний по (runId, ticker)<br/>• Скользящие окна и Z-score<br/>• Правило закрытия дня (EOD) и фильтр флэта"]
         end
 
         subgraph DomainPorts ["Доменные порты (Protocols)"]
@@ -40,11 +40,11 @@ flowchart TB
     end
 
     subgraph InfrastructureLayer ["4. Infrastructure Layer (Интеграции и адаптеры выхода)"]
-        KafkaConn["KafkaConnectionManager<br/>• aiokafka Producer / Consumer<br/>• SASL_SSL + SCRAM-SHA-256<br/>• TLS верификация сертификата"]
+        KafkaConn["KafkaConnectionManager<br/>• confluent-kafka Producer / Consumer<br/>• SASL_SSL + SCRAM-SHA-256<br/>• TLS верификация сертификата"]
         KafkaPub["KafkaPublisherAdapter<br/>• Реализация портов публикации<br/>• Асинхронная отправка с acks='all'"]
-        Mappers["Data Mappers (Сериализация/Десериализация)<br/>• CandleMapper: парсинг JSON -> Command<br/>• RecommendationMapper: домен -> JSON<br/>• EventMapper: регистрация & heartbeat JSON"]
-        StrategyAdapters["Strategy Adapters<br/>• HybridTrioStrategyAdapter<br/>• DonchianStrategyAdapter"]
-        Config["Settings (.env)<br/>• Динамическая конфигурация<br/>• Защита учетных данных"]
+        Mappers["Data Mappers (Сериализация/Десериализация)<br/>• CandleMapper: парсинг JSON -> Command<br/>• RecommendationMapper: домен -> JSON<br/>• EventMapper: регистрация, heartbeat & results"]
+        StrategyAdapters["Strategy Adapters<br/>• DonchianStrategyAdapter<br/>• PairsTradingStrategyAdapter<br/>• HybridTrioStrategyAdapter"]
+        Config["Settings (.env)<br/>• Валидация параметров и SemVer<br/>• Защита учетных данных"]
     end
 
     %% Потоки данных: Вход
@@ -79,7 +79,7 @@ flowchart TB
     PortHbPub -.->|"Реализует"| KafkaPub
 
     KafkaPub -->|"Сериализация через mappers"| Mappers
-    KafkaPub -->|"Отправка через aiokafka"| KafkaConn
+    KafkaPub -->|"Отправка через confluent-kafka"| KafkaConn
     KafkaConn -->|"Защищенный TLS сокет"| ExtKafkaOut
 
     Config -.->|"Параметры и топики"| KafkaConn
@@ -109,7 +109,7 @@ flowchart TB
 - **Порты (`StrategyPort`, `RecommendationPublisherPort`, `RegistrationPublisherPort`, `HeartbeatPublisherPort`):** абстрактные интерфейсы взаимодействия по принципу Dependency Inversion (DIP).
 
 ### 4. Infrastructure Layer
-- **`KafkaConnectionManager`:** управление TLS-контекстом (проверка сертификата сервера `omsu.7bits.it`) и соединениями `aiokafka.AIOKafkaProducer` / `aiokafka.AIOKafkaConsumer`.
+- **`KafkaConnectionManager`:** управление TLS-контекстом (проверка сертификата сервера `omsu.7bits.it`) и соединениями `confluent_kafka.Producer` / `confluent_kafka.Consumer`.
 - **`KafkaPublisherAdapter`:** реализация доменных портов отправки сообщений в соответствующие топики Kafka.
 - **`CandleMapper`, `RecommendationMapper`, `EventMapper`:** взаимная трансляция форматов платформы (включая общее поле `schemaVersion` и структуру событий) и внутренних DTO/сущностей.
 - **`Settings`:** безопасная загрузка конфигурации из `.env` без раскрытия секретов.

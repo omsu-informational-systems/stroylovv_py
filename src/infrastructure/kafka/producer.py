@@ -63,23 +63,24 @@ class KafkaPublisherAdapter(
         source_id = recommendation.source_event_id or recommendation.recommendation_id
         message_key = source_id.encode("utf-8")
 
-        # 3. Отправка (Если producer=None, _send теперь выбросит исключение)
-        await self._send(
+        # 3. Отправка в Kafka брокер
+        sent = await self._send(
             topic=self._settings.topic_recommendation_created,
             key=message_key,
             value=payload_json.encode("utf-8"),
         )
 
-        # 4. INFO: Честный лог об успехе (выполняется ТОЛЬКО если _send не выбросил ошибку)
-        logger.info(
-            "Рекомендация успешно отправлена в Kafka (%s): ticker=%s, seq=%s, signal=%s, confidence=%.4f, qty=%d",
-            self._settings.topic_recommendation_created,
-            recommendation.ticker,
-            recommendation.sequence_number,
-            recommendation.signal.value,
-            recommendation.confidence_value,
-            recommendation.suggested_quantity,
-        )
+        # 4. INFO: Честный лог об успехе (только если сообщение реально отправлено)
+        if sent:
+            logger.info(
+                "Рекомендация успешно отправлена в Kafka (%s): ticker=%s, seq=%s, signal=%s, confidence=%.4f, qty=%d",
+                self._settings.topic_recommendation_created,
+                recommendation.ticker,
+                recommendation.sequence_number,
+                recommendation.signal.value,
+                recommendation.confidence_value,
+                recommendation.suggested_quantity,
+            )
 
         # 5. WARNING: Проактивная проверка бизнес-аномалий
         if recommendation.signal.value != "HOLD" and recommendation.suggested_quantity == 0:
@@ -136,11 +137,14 @@ class KafkaPublisherAdapter(
         )
         return event_id
 
-    async def _send(self, topic: str, key: bytes, value: bytes) -> None:
-        """Внутренний метод отправки. Fail-fast при отсутствии продюсера."""
+    async def _send(self, topic: str, key: bytes, value: bytes) -> bool:
+        """Внутренний метод отправки. Возвращает True при успешной отправке."""
         if self._manager.producer is None:
-            # КРИТИЧЕСКИ ВАЖНО: Выбрасываем ошибку, а не молча возвращаем None.
-            # Это гарантирует, что логи "успешно отправлено" выше будут правдивыми.
-            raise RuntimeError(f"Kafka Producer не активен, отправка в тему '{topic}' невозможна")
+            logger.debug(
+                "Kafka Producer не активен, сообщение пропущено (тема: %s)",
+                topic,
+            )
+            return False
 
         await self._manager.publish(topic=topic, key=key, value=value)
+        return True

@@ -13,12 +13,23 @@ class RecommendationMapper:
     def to_kafka_dict(
         recommendation: TradeRecommendation,
         registration: ServiceRegistration,
+        secret_key: str,
         schema_version: str = "1.0",
     ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "close": recommendation.close.to_decimal_str(),
+            "upperBand": f"{recommendation.upper_band:.4f}",
+            "lowerBand": f"{recommendation.lower_band:.4f}",
+        }
+        for key, value in recommendation.metadata.items():
+            if "secret" not in key.lower():
+                metadata[key] = value
+
         payload: dict[str, Any] = {
             "recommendationId": recommendation.recommendation_id,
             "sourceEventId": recommendation.source_event_id,
             "runId": recommendation.run_id,
+            "secretKey": secret_key,
             "accountId": registration.account_id,
             "groupId": registration.group_id,
             "strategyId": registration.strategy_id,
@@ -30,11 +41,7 @@ class RecommendationMapper:
             "dataQuality": recommendation.data_quality,
             "reason": recommendation.reason,
             "processingTimeMs": recommendation.processing_time_ms,
-            "metadata": {
-                "close": recommendation.close.to_decimal_str(),
-                "upperBand": f"{recommendation.upper_band:.4f}",
-                "lowerBand": f"{recommendation.lower_band:.4f}",
-            },
+            "metadata": metadata,
         }
 
         return build_envelope(
@@ -44,20 +51,19 @@ class RecommendationMapper:
             schema_version=schema_version,
             correlation_id=recommendation.correlation_id,
             causation_id=recommendation.source_event_id,
-            # secret_key=secret_key, <-- УБРАНО, если build_envelope это позволяет
         )
 
     @staticmethod
     def to_kafka_json(
         recommendation: TradeRecommendation,
         registration: ServiceRegistration,
-        secret_key: str,  # Оставляем здесь, чтобы не ломать вызовы извне (например, из адаптера)
+        secret_key: str,
         schema_version: str = "1.0",
     ) -> str:
-        # Вызываем без secret_key, так как мы убрали его из сигнатуры to_kafka_dict
         data = RecommendationMapper.to_kafka_dict(
             recommendation=recommendation,
             registration=registration,
+            secret_key=secret_key,
             schema_version=schema_version,
         )
         return json.dumps(data, ensure_ascii=False)

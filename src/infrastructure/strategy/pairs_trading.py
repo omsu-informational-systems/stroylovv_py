@@ -9,7 +9,7 @@ class PairsTradingStrategyAdapter(StrategyPort):
     """
     Адаптер стратегии парного трейдинга (Infrastructure Layer).
 
-    Реализует StrategyPort. Все параметры (тикеры, окно, z-пороги)
+    Реализует StrategyPort. Все параметры (тикеры, окно, z-пороги, EOD)
     загружаются напрямую из конфигурации Settings (.env).
     """
 
@@ -22,6 +22,7 @@ class PairsTradingStrategyAdapter(StrategyPort):
         window: int | None = None,
         z_entry: float | None = None,
         z_exit: float | None = None,
+        eod_close_time: str | None = None,
     ) -> None:
         cfg = settings or default_settings
         self._model = PairsTradingModel(
@@ -30,6 +31,7 @@ class PairsTradingStrategyAdapter(StrategyPort):
             window=window if window is not None else cfg.pairs_window,
             z_entry=z_entry if z_entry is not None else cfg.pairs_z_entry,
             z_exit=z_exit if z_exit is not None else cfg.pairs_z_exit,
+            eod_close_time=eod_close_time or cfg.eod_close_time,
         )
 
     @property

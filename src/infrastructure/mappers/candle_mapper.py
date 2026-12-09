@@ -92,6 +92,12 @@ class CandleMapper:
         correlation_id = str(correlation_id_raw) if correlation_id_raw is not None else None
 
         interval = str(payload.get("interval") or payload.get("timeframe") or "1d").strip()
+        trading_date_raw = payload.get("tradingDate")
+        trading_date = str(trading_date_raw).strip() if trading_date_raw is not None else None
+        session_phase_raw = payload.get("sessionPhase")
+        session_phase = str(session_phase_raw).strip() if session_phase_raw is not None else None
+        raw_warmup = payload.get("isWarmup", payload.get("warmup", False))
+        is_warmup = raw_warmup if isinstance(raw_warmup, bool) else str(raw_warmup).strip().lower() == "true"
 
         return ProcessCandleCommand(
             ticker=ticker,
@@ -106,4 +112,7 @@ class CandleMapper:
             correlation_id=correlation_id,
             run_id=run_id,
             sequence_number=sequence_number,
+            trading_date=trading_date,
+            session_phase=session_phase,
+            is_warmup=is_warmup,
         )

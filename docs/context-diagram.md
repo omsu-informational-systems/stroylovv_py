@@ -34,15 +34,17 @@ flowchart TB
     KafkaBroker -->|"7. Чтение account.registration.request"| Platform
     Platform -->|"8. Публикация account.registration.result"| KafkaBroker
     KafkaBroker -->|"9. Потребление account.registration.result"| StrategyService
-    StrategyService -->|"10. Периодическая публикация account.service.heartbeat (каждые 10с)"| KafkaBroker
+    StrategyService -->|"10. Периодическая публикация account.service.heartbeat (каждые 5с)"| KafkaBroker
     KafkaBroker -->|"11. Мониторинг активности сервиса"| Platform
 
     %% Торговые рекомендации
     StrategyService -->|"12. Публикация strategy.recommendation.created (BUY/SELL/HOLD)"| KafkaBroker
     KafkaBroker -->|"13. Учет сигналов и исполнение сделок в виртуальном портфеле"| Platform
+    Platform -->|"14. Публикация strategy.recommendation.result"| KafkaBroker
+    KafkaBroker -->|"15. Чтение strategy.recommendation.result"| StrategyService
 
     %% Healthcheck
-    Orchestrator -->|"14. HTTP GET /health (Liveness/Readiness Probe)"| StrategyService
+    Orchestrator -->|"16. HTTP GET /health (Liveness/Readiness Probe)"| StrategyService
 ```
 
 ---
@@ -54,11 +56,12 @@ flowchart TB
 | **1** | Студент | `breakout-strategy` | CLI / Git / Docker | Конфигурирование параметров стратегии через `.env`, локальный запуск и просмотр структурированных логов. |
 | **2** | Преподаватель | Платформа | Web UI / Admin API | Выдача персональной пары «ключ / секрет», согласование топика свечей, проверка списка зарегистрированных студентов. |
 | **3** | Преподаватель | Candle Feed | Внутренний триггер | Запуск стенда Replay исторических срезов Мосбиржи. |
-| **4** | Candle Feed | Kafka Broker | Kafka (`market.candle.default`) | Поставка потока сформированных дневных свечей (`market.candle.closed`). |
-| **5** | Kafka Broker | `breakout-strategy` | Kafka (Consumer group `candles-student-key-05`) | Чтение свечей целевых тикеров (`SBER`, `T`, `OZON` и др.) с ручным подтверждением смещения (At-Least-Once). |
-| **6-7**| `breakout-strategy` | Платформа | Kafka (`account.registration.request`) | Запрос регистрации при старте сервиса со стабильными идентификаторами (`secretKey`, `accountName`, `groupId`, `serviceName`, `strategyName`). |
-| **8-9**| Платформа | `breakout-strategy` | Kafka (`account.registration.result`) | Ответ на запрос регистрации (`success: bool`, `reason: str`). При отказе сервис блокирует публикацию рекомендаций. |
-| **10-11**| `breakout-strategy`| Платформа | Kafka (`account.service.heartbeat`) | Периодический сигнал жизнедеятельности сервиса (каждые 10 секунд). |
-| **12-13**| `breakout-strategy`| Платформа | Kafka (`strategy.recommendation.created`) | Отправка торговых рекомендаций (`BUY`, `SELL`, `HOLD`) с указанием расчетных границ канала и метрики `confidence`. |
-| **14**| Orchestrator | `breakout-strategy` | HTTP (`GET /health`) | Проверка состояния сервиса и доступности брокера Kafka. |
+| **4** | Candle Feed | Kafka Broker | Kafka (`CANDLE_TOPIC`) | Поставка потока сформированных свечей (`market.candle.closed`). |
+| **5** | Kafka Broker | `breakout-strategy` | Kafka (Consumer group `<KAFKA_GROUP_ID>.candles`) | Чтение свечей с ручным синхронным подтверждением смещения (At-Least-Once). |
+| **6-7**| `breakout-strategy` | Платформа | Kafka (`account.registration.request`) | Запрос регистрации при старте сервиса со стабильными идентификаторами (`secretKey`, `accountId`, `accountName`, `groupId`, `serviceName`, `strategyId`, `strategyName`). |
+| **8-9**| Платформа | `breakout-strategy` | Kafka (`account.registration.result`) | Ответ на запрос регистрации (`status: REGISTERED/REJECTED`, `reason`). При отказе сервис блокирует публикацию рекомендаций. |
+| **10-11**| `breakout-strategy`| Платформа | Kafka (`account.service.heartbeat`) | Периодический сигнал жизнедеятельности сервиса (по умолчанию каждые 5 секунд). |
+| **12-13**| `breakout-strategy`| Платформа | Kafka (`strategy.recommendation.created`) | Отправка торговых рекомендаций (`BUY`, `SELL`, `HOLD`) с границами канала, метрикой `confidence`, `reason` и `metadata`. |
+| **14-15**| Платформа | `breakout-strategy` | Kafka (`strategy.recommendation.result`) | Получение результатов исполнения рекомендаций (группа `<KAFKA_GROUP_ID>.answers`, фильтрация по `accountId` и `strategyId`). |
+| **16**| Orchestrator | `breakout-strategy` | HTTP (`GET /health`) | Проверка состояния сервиса и доступности брокера Kafka. |
 

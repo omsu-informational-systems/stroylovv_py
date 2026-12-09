@@ -2,6 +2,7 @@
 
 * **Автор:** Виталий Стройлов (учебная группа МИБ-401)
 * **Репозиторий:** [omsu-informational-systems/stroylovv_py](https://github.com/omsu-informational-systems/stroylovv_py)
+* **Требования и сценарии:** [docs/requirements.md](requirements.md) | [docs/use-cases.md](use-cases.md)
 * **План задач и трекер:** [docs/project-tasks.md](project-tasks.md) | [GitHub Issues](https://github.com/omsu-informational-systems/stroylovv_py/issues)
 * **Архитектурные схемы:** [Контекстная схема](context-diagram.md) | [Компонентная схема](component-diagram.md)
 
@@ -63,12 +64,14 @@ flowchart TB
     KafkaBroker -->|"7. Регистрация сервиса на платформе"| Platform
     Platform -->|"8. Публикация account.registration.result"| KafkaBroker
     KafkaBroker -->|"9. Потребление account.registration.result"| StrategyService
-    StrategyService -->|"10. Публикация account.service.heartbeat (каждые 10с)"| KafkaBroker
+    StrategyService -->|"10. Публикация account.service.heartbeat (каждые 5с)"| KafkaBroker
 
     StrategyService -->|"11. Публикация strategy.recommendation.created (BUY/SELL/HOLD)"| KafkaBroker
     KafkaBroker -->|"12. Учет сигналов и виртуальный портфель"| Platform
+    Platform -->|"13. Публикация strategy.recommendation.result"| KafkaBroker
+    KafkaBroker -->|"14. Чтение strategy.recommendation.result"| StrategyService
 
-    Orchestrator -->|"13. HTTP GET /health (Liveness/Readiness Probe)"| StrategyService
+    Orchestrator -->|"15. HTTP GET /health (Liveness/Readiness Probe)"| StrategyService
 ```
 
 *Полная контекстная схема и таблица взаимодействий:* [docs/context-diagram.md](context-diagram.md).
@@ -109,7 +112,7 @@ flowchart TB
     end
 
     subgraph InfrastructureLayer ["4. Infrastructure Layer"]
-        KafkaConn["KafkaConnectionManager (aiokafka, SASL_SSL)"]
+        KafkaConn["KafkaConnectionManager (confluent-kafka, SASL_SSL)"]
         KafkaPub["KafkaPublisherAdapter"]
         Mappers["Mappers (Candle, Recommendation, Event)"]
         StrategyAdapters["HybridTrioStrategyAdapter / Donchian"]
@@ -156,7 +159,8 @@ flowchart TB
 * Поддержание скользящего окна расчета в оперативной памяти без внешних баз данных.
 * Расчет пробоя уровней ценового канала Дончяна и статистического арбитража.
 * Формирование и надежная публикация рекомендаций в топик `strategy.recommendation.created` с ключом партиционирования по тикеру.
-* Публикация периодического сигнала состояния `account.service.heartbeat` (каждые 10 секунд).
+* Публикация периодического сигнала состояния `account.service.heartbeat` (по умолчанию каждые 5 секунд).
+* Изоляция состояний стратегий по `runId` и инструменту и закрытие открытой позиции в конце торгового дня (EOD).
 * Предоставление неавторизованного HTTP-эндпоинта `GET /health` с диагностикой состояния подключения.
 * Отказоустойчивость: автоматическое восстановление соединения при временной недоступности или перезапуске брокера Kafka без падения процесса.
 
@@ -184,7 +188,7 @@ flowchart TB
   "eventType": "account.registration.request",
   "secretKey": "student-key-05",
   "accountName": "Виталий Стройлов",
-  "groupId": "МОБ-301",
+  "groupId": "МИБ-401",
   "serviceName": "breakout-strategy",
   "strategyName": "hybrid-breakout",
   "timestamp": "2026-11-12T03:22:52Z"

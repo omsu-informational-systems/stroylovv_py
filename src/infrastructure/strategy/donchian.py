@@ -10,7 +10,7 @@ class DonchianStrategyAdapter(StrategyPort):
     Адаптер стратегии канала Дончяна (Infrastructure Layer).
 
     Реализует доменный порт StrategyPort.
-    Параметр окна загружается напрямую из конфигурации Settings (.env).
+    Параметры окна, шортов и времени закрытия дня загружаются из Settings (.env).
     """
 
     def __init__(
@@ -18,10 +18,14 @@ class DonchianStrategyAdapter(StrategyPort):
         settings: Settings | None = None,
         *,
         window: int | None = None,
+        allow_short: bool | None = None,
+        eod_close_time: str | None = None,
     ) -> None:
         cfg = settings or default_settings
         self._channel = DonchianChannel(
-            window=window if window is not None else cfg.strategy_window
+            window=window if window is not None else cfg.strategy_window,
+            allow_short=allow_short if allow_short is not None else cfg.donchian_allow_short,
+            eod_close_time=eod_close_time or cfg.eod_close_time,
         )
 
     @property

@@ -1,10 +1,19 @@
 from pathlib import Path
+import re
 
-from pydantic import AnyHttpUrl, EmailStr
+from pydantic import AnyHttpUrl, EmailStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
+
+_SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+)
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 class Settings(BaseSettings):
@@ -47,6 +56,8 @@ class Settings(BaseSettings):
     strategy_type: str = "hybrid"  # "hybrid" (гибрид), "pairs" (пары) или "donchian" (Дончян)
     strategy_window: int = 20
     default_order_quantity: int = 1
+    donchian_allow_short: bool = True
+    eod_close_time: str = "23:40"  # Время закрытия позиций по МСК (HH:MM)
 
     # Настройки парного трейдинга (SBER + T)
     pairs_primary_ticker: str = "T"
@@ -64,6 +75,54 @@ class Settings(BaseSettings):
     hybrid_z_entry: float = 1.8
     hybrid_z_exit: float = 0.5
     hybrid_volume_multiplier: float = 1.25
+
+    @field_validator("app_version")
+    @classmethod
+    def validate_app_version(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return "1.0.0"
+        if not _SEMVER_RE.match(cleaned):
+            raise ValueError(
+                f"APP__VERSION должен соответствовать SemVer 2.0.0 без префикса 'v', получено: {value!r}"
+            )
+        return cleaned
+
+    @field_validator("strategy_type")
+    @classmethod
+    def validate_strategy_type(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"donchian", "pairs", "hybrid"}:
+            raise ValueError(
+                f"STRATEGY_TYPE должен быть одним из (donchian, pairs, hybrid), получено: {value!r}"
+            )
+        return normalized
+
+    @field_validator("eod_close_time")
+    @classmethod
+    def validate_eod_close_time(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _HHMM_RE.match(cleaned):
+            raise ValueError(
+                f"EOD_CLOSE_TIME должен быть в формате HH:MM (00:00..23:59), получено: {value!r}"
+            )
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_strategy_params(self) -> "Settings":
+        if self.strategy_window < 2:
+            raise ValueError("STRATEGY_WINDOW должен быть >= 2")
+        if self.default_order_quantity < 1:
+            raise ValueError("DEFAULT_ORDER_QUANTITY должен быть >= 1")
+        if self.pairs_window < 3:
+            raise ValueError("PAIRS_WINDOW должен быть >= 3")
+        if self.pairs_z_entry <= 0 or not (0 <= self.pairs_z_exit < self.pairs_z_entry):
+            raise ValueError("PAIRS_Z_EXIT должен быть в диапазоне [0, PAIRS_Z_ENTRY)")
+        if self.hybrid_donchian_window < 2 or self.hybrid_pairs_window < 3:
+            raise ValueError("HYBRID_DONCHIAN_WINDOW >= 2 и HYBRID_PAIRS_WINDOW >= 3 обязательны")
+        if self.hybrid_z_entry <= 0 or not (0 <= self.hybrid_z_exit < self.hybrid_z_entry):
+            raise ValueError("HYBRID_Z_EXIT должен быть в диапазоне [0, HYBRID_Z_ENTRY)")
+        return self
 
     # --- Подключение к защищенной Kafka платформы (SASL_SSL + SCRAM-SHA-256) ---
     kafka_bootstrap_servers: str = "omsu.7bits.it:9094"

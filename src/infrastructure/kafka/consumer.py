@@ -1,3 +1,5 @@
+from decimal import InvalidOperation
+import json
 import asyncio
 import logging
 import time
@@ -12,6 +14,7 @@ from src.application.use_cases.process_registration_result import (
 )
 from src.application.use_cases.register_service import RegisterServiceUseCase
 from src.domain.entities.registration import ServiceRegistration
+from src.domain.exceptions.base import DomainError
 from src.domain.ports.consumer import EventConsumerPort
 from src.infrastructure.config.settings import Settings
 from src.infrastructure.kafka.client import KafkaConnectionManager
@@ -222,15 +225,34 @@ class KafkaConsumerService(EventConsumerPort):
         """
         Обработать одно сообщение из темы свечей:
         - Если eventType != market.candle.closed -> коммит и пропуск.
+        - Если сообщение повреждено/невалидно -> предупреждение, коммит и безопасный пропуск без остановки consumer.
         - Если market.candle.closed -> обработка и подтверждённая публикация, затем sync commit.
-        - При ошибке публикации смещение НЕ подтверждается!
+        - При ошибке публикации в брокер смещение НЕ подтверждается!
         """
         raw = message.value()
         if raw is None:
             await asyncio.to_thread(self._commit_sync, consumer, message)
             return
 
-        event_type, command = CandleMapper.parse_kafka_envelope(raw)
+        try:
+            event_type, command = CandleMapper.parse_kafka_envelope(raw)
+        except (
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            InvalidOperation,
+        ) as parse_err:
+            logger.warning(
+                "Пропуск некорректного сообщения в теме свечей (partition=%s, offset=%s): %s",
+                message.partition(),
+                message.offset(),
+                parse_err,
+            )
+            await asyncio.to_thread(self._commit_sync, consumer, message)
+            return
+
         if command is None:
             logger.debug(
                 "Пропуск события с типом eventType=%s в теме свечей (offset=%s)",
@@ -252,7 +274,18 @@ class KafkaConsumerService(EventConsumerPort):
         )
 
         # Обрабатываем свечу и публикуем рекомендацию с подтверждением доставки брокером
-        await self._candle_use_case.execute(command)
+        try:
+            await self._candle_use_case.execute(command)
+        except DomainError as domain_err:
+            logger.warning(
+                "Пропуск невалидных данных свечи (ticker=%s, partition=%s, offset=%s): %s",
+                command.ticker,
+                message.partition(),
+                message.offset(),
+                domain_err,
+            )
+            await asyncio.to_thread(self._commit_sync, consumer, message)
+            return
 
         # At-Least-Once: фиксируем смещение ТОЛЬКО после успешной обработки и подтверждённой публикации
         await asyncio.to_thread(self._commit_sync, consumer, message)
